@@ -50,13 +50,41 @@ from Metrics_core import check_s1, field_bootstrap, metrics, paired_backbones, s
 from Train_config import experiments
 
 
-def arguments(argv=None):
+def arguments(argv=None, *, preset=None, masking=False, description=None):
+    """Keep the general CLI and paper-specific launchers on one argument schema.
+    分表入口锁定试验类型，训练参数仍从同一份模型配置读取。
+    """
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=description or __doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("action", choices=["list", "audit", "split", "train", "profile"])
-    parser.add_argument("--menu", choices=experiments(), default="main")
-    parser.add_argument("--model", help="Name from list, or all for an entire menu")
+    if preset is None:
+        parser.add_argument("action", choices=["list", "audit", "split", "train", "profile"])
+        parser.add_argument("--menu", choices=experiments(), default="main")
+        parser.add_argument("--model", help="Name from list, or all for an entire menu")
+        parser.add_argument("--mask", action="store_true", help="Appendix H channel masking")
+    else:
+        parser.set_defaults(action="train", menu=preset, mask=masking)
+        if masking:
+            parser.set_defaults(model="3HF")
+        else:
+            parser.add_argument("--model", choices=["all", *experiments()[preset]], default="all")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Describe the configurations and splits without reading sensors or fitting a model",
+    )
+    if preset in (None, "inputs"):
+        parser.add_argument(
+            "--figure11-dir",
+            type=Path,
+            help="External folder for the nine-panel figure and its statistics",
+        )
+    if preset in (None, "pca"):
+        parser.add_argument("--pca-stats", type=Path, help="New external CSV with one row per fold")
+        parser.add_argument(
+            "--fit-only", action="store_true", help="Time the shared H3 fits without training a network"
+        )
+    parser.set_defaults(figure11_dir=None, pca_stats=None, fit_only=False)
     parser.add_argument("--manifest", type=Path, default=S1)
     parser.add_argument("--data", type=Path, help="External specimen directory")
     parser.add_argument(
@@ -68,19 +96,26 @@ def arguments(argv=None):
     parser.add_argument("--device", default="auto")
     parser.add_argument("--no-pretraining", action="store_true")
     parser.add_argument(
-        "--mask", action="store_true", help="Appendix H sensitivity tests on the full eight-fold model"
-    )
-    parser.add_argument(
         "--onnx-dir", type=Path, help="Optional external directory for one selected graph per round"
     )
     parser.add_argument("--predictions", type=Path, help="Optional new CSV outside this repository")
     args = parser.parse_args(argv)
-    if args.action in ("train", "profile") and not args.data:
+    if args.action in ("train", "profile") and not args.data and not args.dry_run:
         parser.error("Sensor data required. Use audit for the public table alone.")
     if not 1 <= args.epochs <= 1000 or (args.batch_size is not None and args.batch_size < 1):
         parser.error("Invalid epochs or batch size")
     if args.mask and (args.menu != "main" or args.model not in (None, "3HF")):
         parser.error("Use --menu main --model 3HF for masking")
+    if args.figure11_dir and (
+        args.action != "train" or args.menu != "inputs" or args.model != "all" or args.round is not None
+    ):
+        parser.error("Figure 11 needs all Table 4 inputs and all eight folds")
+    if (args.pca_stats or args.fit_only) and (args.action != "train" or args.menu != "pca"):
+        parser.error("Use the pca training menu for Appendix I diagnostics")
+    if args.fit_only and (args.predictions or args.onnx_dir):
+        parser.error("Fitting priors alone does not produce network predictions or graphs")
+    if args.pca_stats and args.predictions and args.pca_stats.resolve() == args.predictions.resolve():
+        parser.error("Use different paths for predictions and PCA statistics")
     return args
 
 
@@ -129,10 +164,19 @@ def dispatch(args):
     if args.action == "profile" and args.round is None:
         rounds = [1]
     splits = [split(rows, r, lofo) for r in rounds]
-    if args.action == "split":
-        return {
+    if args.action == "split" or args.dry_run:
+        counts = {
             s.held_out: dict(training=len(s.train), validation=len(s.validation), test=len(s.test))
             for s in splits
+        }
+        if args.action == "split":
+            return counts
+        return {
+            "menu": args.menu,
+            "configuration_names": [s.name for s in jobs],
+            "splits": counts,
+            "mask": args.mask,
+            "fit_only": args.fit_only,
         }
     import torch
     from Train_config import build_model
@@ -140,6 +184,18 @@ def dispatch(args):
     from Train_export_onnx import external_folder
 
     device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    if args.pca_stats:
+        external_folder(args.pca_stats.parent)
+        if args.pca_stats.exists():
+            raise FileExistsError("Use a new file for the per-fold statistics")
+    if args.figure11_dir:
+        from Figure11 import validate_dir
+
+        out = validate_dir(args.figure11_dir)
+        if (args.predictions and args.predictions.resolve().is_relative_to(out)) or (
+            args.onnx_dir and args.onnx_dir.resolve().is_relative_to(out)
+        ):
+            raise ValueError("Keep the figure directory separate from model and CSV exports")
     if args.onnx_dir:
         external_folder(args.onnx_dir)
     if args.predictions:
@@ -157,11 +213,21 @@ def dispatch(args):
         return out
     y = np.full(len(rows), np.nan)
     predictions = {}
+    pca_records = []
+    if args.menu == "pca":
+        from Metrics_PcaAblation import fold_record, report
     for s in splits:
         # One training-only prior per resolution per round. No reuse across folds.
         # 各输入对照在同一轮内共享训练图像先验，换折即清空。
         priors = {}
         test = np.array(s.test)
+        if args.fit_only:
+            # The matched fit uses only images from training specimens.
+            # 此路径仅进行离线先验计算，不调用网络训练或测试。
+            spec = jobs[0]
+            ds = SoilSamples(args.data, rows, spec.side, ("image",))
+            pca_records.append(fold_record(s, fit_prior(spec, ds, s)))
+            continue
         for spec in jobs:
             dest = None
             if args.onnx_dir:
@@ -188,6 +254,13 @@ def dispatch(args):
                 if np.isfinite(p[test]).any():
                     raise ValueError("Repeated test prediction")
                 p[test] = estimate
+        if args.menu == "pca":
+            # All five variants share exactly one reference fit in each round.
+            # 仅在该折所有配置完成后取一次统计，避免重算或累计五次。
+            (shared_prior,) = priors.values()
+            pca_records.append(fold_record(s, shared_prior))
+    if args.fit_only:
+        return {"pca_fit": report(pca_records, args.pca_stats)}
     ix = np.array(sorted(i for s in splits for i in s.test))
     if args.round is None and len(ix) != len(rows):
         raise ValueError("Incomplete test coverage")
@@ -195,6 +268,8 @@ def dispatch(args):
     result = {k: summarize(y[ix], v[ix], g) for k, v in predictions.items()}
     if name == "all" and args.round is None:
         result["paired"] = compare(rows, y, predictions, args.menu)
+    if args.menu == "pca":
+        result["pca_fit"] = report(pca_records, args.pca_stats)
     if args.mask:
         ref = predictions["3HF"][ix]
         base = metrics(y[ix], ref)
@@ -217,11 +292,18 @@ def dispatch(args):
                 writer.writerow(
                     [rows[i].key, rows[i].field, g[j], y[i], *[v[i] for v in predictions.values()]]
                 )
+    if args.figure11_dir:
+        from Figure11 import export
+
+        result["figure11"] = export(
+            y[ix], {k: v[ix] for k, v in predictions.items()}, args.figure11_dir
+        )
     return result
 
 
-def main(argv=None):
-    print(json.dumps(dispatch(arguments(argv)), indent=2, ensure_ascii=False, allow_nan=False))
+def main(argv=None, *, preset=None, masking=False, description=None):
+    args = arguments(argv, preset=preset, masking=masking, description=description)
+    print(json.dumps(dispatch(args), indent=2, ensure_ascii=False, allow_nan=False))
 
 
 if __name__ == "__main__":

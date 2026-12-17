@@ -48,7 +48,7 @@ def fit_fold_pca_priors(
         raise ValueError("当前折训练集为空，无法拟合图像 PCA 先验。")
     started = perf_counter()
     all_h3 = prior_math.RunningPCAStats(IMAGE_CHANNELS) if paired_high3 else None
-    all_seconds = screened_seconds = 0.0
+    all_seconds = screened_seconds = screening_only_seconds = 0.0
     bands = normalize_mfpchf_structure(structure)
     norm_eps = prior_math.DEFAULT_NORM_EPS
     normalization_stats = {band: prior_math.RunningChannelNormStats(IMAGE_CHANNELS) for band in bands}
@@ -82,6 +82,10 @@ def fit_fold_pca_priors(
                 vectors = prior_math.select_structural_vectors(
                     normalized, **STRUCTURE_SCREENING, background_rng=background_rng
                 )
+                if paired_high3 and band == "high3":
+                    # The screen timer is nested in the H3 screen-and-fit interval.
+                    # 筛选单独计时，到保留向量产生为止，不能再与筛选拟合总耗时相加。
+                    screening_only_seconds += perf_counter() - tick
             pca_stats[band].update(vectors)
             if paired_high3 and band == "high3":
                 screened_seconds += perf_counter() - tick
@@ -125,5 +129,6 @@ def fit_fold_pca_priors(
             "joint_total": perf_counter() - started,
             "high3_all_only": all_seconds,
             "high3_screen_and_fit_only": screened_seconds,
+            "high3_screen_only": screening_only_seconds,
         }
     return priors
